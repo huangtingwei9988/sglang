@@ -1713,6 +1713,31 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if topk_result is not None:
                 return topk_result
 
+        if use_dg_native and dcp_size == 1:
+            from sglang.srt.layers.attention.dsa.hisparse_sbo import (
+                try_hisparse_sbo_topk,
+            )
+
+            sbo_topk = try_hisparse_sbo_topk(
+                indexer=self,
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                q_fp8=q_fp8,
+                weights=weights,
+                metadata=metadata,
+                kv_cache_fp8=kv_cache_fp8,
+                block_tables=block_tables,
+                seqlens_32=seqlens_32,
+                ctx_lens_2d=seqlens_32_2d,
+                max_seq_len=max_seq_len,
+                blocksize=blocksize,
+                q_offset=q_offset,
+                num_reqs=B,
+                next_n=next_n,
+            )
+            if sbo_topk is not None:
+                return sbo_topk
+
         # SM100 DeepGEMM paged MQA requires batch_size <= num_sms; chunk larger batches.
         # Exception: with DCP-sharded index K, the unchunked call is bitwise equal to
         # the chunked path up to 1024 reqs x next_n 8 (DeepGEMM 0.2.3 on GB300).

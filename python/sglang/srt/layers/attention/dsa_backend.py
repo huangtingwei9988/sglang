@@ -941,6 +941,8 @@ class DeepseekSparseAttnBackend(
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         self.hisparse_coordinator = model_runner.hisparse_coordinator
+        self._hisparse_sbo = None
+        self._hisparse_sbo_pending = None
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         # Zero never gathers; init_dcp_prefill_crossover prices the route once
         # the model runner knows which owned route the model takes.
@@ -2372,6 +2374,12 @@ class DeepseekSparseAttnBackend(
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        if self.hisparse_coordinator is not None:
+            from sglang.srt.layers.attention.dsa.hisparse_sbo import (
+                prepare_hisparse_sbo,
+            )
+
+            prepare_hisparse_sbo(self, max_num_tokens)
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
@@ -3119,24 +3127,41 @@ class DeepseekSparseAttnBackend(
                 )
 
         # todo hisparse: to cover more backends
+        sbo_pending = None
         if self.hisparse_coordinator is not None:
             if forward_batch.forward_mode.is_target_verify():
-                num_reqs = forward_batch.req_pool_indices.shape[0]
-                num_steps = self.speculative_num_draft_tokens
-                assert topk_indices is not None
-                grouped_topk_indices = topk_indices.view(num_reqs, num_steps, -1)
-                assert metadata.dsa_seqlens_expanded is not None
-                page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
-                    forward_batch.req_pool_indices,
-                    metadata.dsa_seqlens_expanded,
-                    grouped_topk_indices,
-                    layer.layer_id,
-                ).view(num_reqs * num_steps, -1)
+                from sglang.srt.layers.attention.dsa.hisparse_sbo import (
+                    take_pending_for_layer,
+                )
+
+                sbo_pending = take_pending_for_layer(self, layer.layer_id)
+                if sbo_pending is not None:
+                    # Half 0 is already copied. Half 1 is copied under attention
+                    # when this layer stays on flashmla_sparse.
+                    page_table_1 = sbo_pending.page_table
+                else:
+                    num_reqs = forward_batch.req_pool_indices.shape[0]
+                    num_steps = self.speculative_num_draft_tokens
+                    assert topk_indices is not None
+                    grouped_topk_indices = topk_indices.view(num_reqs, num_steps, -1)
+                    assert metadata.dsa_seqlens_expanded is not None
+                    page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
+                        forward_batch.req_pool_indices,
+                        metadata.dsa_seqlens_expanded,
+                        grouped_topk_indices,
+                        layer.layer_id,
+                    ).view(num_reqs * num_steps, -1)
             else:
                 # flash_mla_sparse_fwd / tilelang require int32 page indices.
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1
                 ).to(torch.int32)
+        if sbo_pending is not None and not (
+            dsa_impl == "flashmla_sparse"
+            and topk_transform_method != TopkTransformMethod.RAGGED
+        ):
+            sbo_pending.finish_both()
+            sbo_pending = None
 
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -3293,6 +3318,16 @@ class DeepseekSparseAttnBackend(
                     sm_scale=layer.scaling,
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
+                )
+            if sbo_pending is not None:
+                return sbo_pending.attend(
+                    self,
+                    q_all,
+                    kv_cache,
+                    layer.scaling,
+                    layer.v_head_dim,
+                    metadata.dsa_cache_seqlens_int32,
+                    attn_sink,
                 )
             return self._forward_flashmla_sparse(
                 q_all=q_all,

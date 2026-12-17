@@ -558,6 +558,8 @@ class HiSparseSpecSwapManager:
         compressed_seq_lens: torch.Tensor,
         top_k_result: torch.Tensor,
         layer_id: int,
+        *,
+        req_offset: int = 0,
         **plan,
     ) -> torch.Tensor:
         if not self.enabled:
@@ -570,7 +572,18 @@ class HiSparseSpecSwapManager:
                 f"got {num_steps}."
             )
         assert self.top_k_device_locs is not None
-        top_k_indices = self.top_k_device_locs[:num_reqs, :num_steps, :num_top_k]
+        if req_offset == 0:
+            top_k_indices = self.top_k_device_locs[:num_reqs, :num_steps, :num_top_k]
+        else:
+            end = req_offset + num_reqs
+            if req_offset < 0 or end > self.top_k_device_locs.shape[0]:
+                raise RuntimeError(
+                    f"HiSparse spec swap offset {req_offset}:{end} is outside "
+                    f"{self.top_k_device_locs.shape[0]} request slots."
+                )
+            top_k_indices = self.top_k_device_locs[
+                req_offset:end, :num_steps, :num_top_k
+            ]
         coordinator = self._coordinator
         load_cache_to_device_buffer_spec_mla(
             top_k_tokens=top_k_result,
@@ -1464,6 +1477,7 @@ class HiSparseCoordinator:
         top_k_result: torch.Tensor,
         layer_id: int,
         record_plan: bool = False,
+        req_offset: int = 0,
     ) -> torch.Tensor:
         """Run the full plan+IO swap-in kernel for one layer; return its slot table.
 
@@ -1487,6 +1501,7 @@ class HiSparseCoordinator:
                 compressed_seq_lens,
                 top_k_result,
                 layer_id,
+                req_offset=req_offset,
                 **plan,
             )
         if top_k_result.ndim != 2:
@@ -1583,12 +1598,23 @@ class HiSparseCoordinator:
         compressed_seq_lens: torch.Tensor,
         top_k_result: torch.Tensor,
         layer_id: int,
+        req_offset: int = 0,
     ) -> torch.Tensor:
         """Swap selected top-k tokens into device memory and return their indices.
 
         With prefetch enabled, anchors swap in synchronously (recording the miss
         plan) and prefetch their skip layers' copies; skip layers just wait.
+
+        ``req_offset`` writes a speculative half-batch into
+        ``top_k_device_locs[offset:offset + num_reqs]`` so the two halves of one
+        verify batch do not overwrite each other. It is only valid while
+        prefetch is off: prefetch records one plan for the whole batch.
         """
+        if req_offset != 0 and (self.enable_prefetch or top_k_result.ndim != 3):
+            raise RuntimeError(
+                "HiSparse req_offset is only valid for a speculative swap "
+                "with shared-index prefetch disabled."
+            )
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
         if not self.enable_prefetch:
@@ -1597,6 +1623,7 @@ class HiSparseCoordinator:
                 compressed_seq_lens,
                 top_k_result,
                 layer_id,
+                req_offset=req_offset,
             )
 
         num_reqs = req_pool_indices.size(0)
