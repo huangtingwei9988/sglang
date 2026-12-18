@@ -47,7 +47,6 @@ def _reason(**overrides) -> str | None:
         draft_tokens=next_n,
         topk_v2=True,
         index_topk=2048,
-        page_table_rows=rows,
         score_table_rows=rows,
         seqlen_rows=rows,
         pool_reqs=num_reqs,
@@ -88,7 +87,6 @@ def test_gates_keep_the_full_batch_path():
             draft_tokens=1,
             q_rows=rows,
             q_offset=rows,
-            page_table_rows=rows,
             score_table_rows=rows,
             seqlen_rows=rows,
         )
@@ -100,8 +98,8 @@ def test_gates_keep_the_full_batch_path():
     assert _reason(topk_v2=False) == "topk"
     assert _reason(index_topk=0) == "topk"
     assert _reason(index_topk=2049) == "topk"
-    assert _reason(page_table_rows=1) == "rows"
     assert _reason(score_table_rows=MIN_REQUESTS) == "rows"
+    assert _reason(seqlen_rows=MIN_REQUESTS) == "rows"
     assert _reason(pool_reqs=MIN_REQUESTS - 1) == "shape"
 
 
@@ -234,3 +232,148 @@ def test_pending_attend_waits_done0_then_done1_and_releases():
     assert calls == [("attn", 4), ("attn", 4)]
     assert current.waited_events == [events.done0, events.done1]
     assert backend._hisparse_sbo_pending is None
+
+
+def test_score_half_requests_raw_logical_indices_without_page_table():
+    from sglang.srt.layers.attention.dsa.hisparse_sbo import (
+        _BatchPlanCache,
+        _score_half,
+    )
+
+    recorded: dict[str, object] = {}
+
+    class _FakeIndexer:
+        def _paged_mqa_logits(
+            self, q, kv, w, ctx, pages, sched, max_len, clean_logits=False
+        ):
+            recorded["pages_shape"] = tuple(pages.shape)
+            return torch.zeros((q.shape[0] * q.shape[1], max_len), dtype=torch.float32)
+
+        def _mask_init_and_local_tokens(self, logits, lengths):
+            return logits
+
+    def _fake_topk(scores, seq_lens, page_tables, out, page_size, metadata):
+        recorded["page_tables"] = page_tables
+        recorded["page_size"] = page_size
+        out.zero_()
+
+    with (
+        patch(
+            "sglang.srt.layers.attention.dsa.utils.resolve_paged_mqa_logits_metadata_fn",
+            return_value=lambda ctx, bs, sms: torch.zeros(1, dtype=torch.int32),
+        ),
+        patch(
+            "sglang.srt.layers.deep_gemm_wrapper.entrypoint.configure_deep_gemm_num_sms",
+            side_effect=lambda sms: patch.dict({}, {}),
+        ),
+        patch(
+            "sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2",
+            side_effect=lambda lengths, out: out.zero_(),
+        ),
+        patch(
+            "sglang.kernels.ops.attention.dsv4.topk.topk_transform_paged_v2",
+            side_effect=_fake_topk,
+        ),
+    ):
+        num_reqs, next_n, topk = 4, 2, 8
+        rows = num_reqs * next_n
+        out = torch.empty((rows // 2, topk), dtype=torch.int32)
+        plan = torch.empty((rows // 2 + 1, 2), dtype=torch.int32)
+        cache = _BatchPlanCache(key=("k",), layer_id=0)
+        _score_half(
+            _FakeIndexer(),
+            q_fp8=torch.zeros((rows, 2, 4), dtype=torch.float32),
+            weights=torch.zeros((rows, 2), dtype=torch.float32),
+            kv_cache_fp8=torch.zeros((1, 1), dtype=torch.float32),
+            block_tables=torch.zeros((rows, 4), dtype=torch.int32),
+            ctx_lens_2d=torch.full((num_reqs, next_n), 16, dtype=torch.int32),
+            seqlens=torch.full((rows,), 16, dtype=torch.int32),
+            max_seq_len=32,
+            next_n=next_n,
+            req_start=0,
+            req_end=num_reqs // 2,
+            num_sms=132,
+            blocksize=64,
+            plan=plan,
+            out=out,
+            batch_cache=cache,
+            half_idx=0,
+        )
+
+    assert recorded["page_tables"] is None
+    assert recorded["page_size"] == 1
+    assert recorded["pages_shape"] == (num_reqs // 2, 4)
+
+
+def test_score_half_split_mode_slices_per_token_rows_for_sm90():
+    from sglang.srt.layers.attention.dsa.hisparse_sbo import (
+        _BatchPlanCache,
+        _score_half,
+    )
+
+    recorded: dict[str, object] = {}
+
+    class _FakeIndexer:
+        def _paged_mqa_logits(
+            self, q, kv, w, ctx, pages, sched, max_len, clean_logits=False
+        ):
+            recorded["q_shape"] = tuple(q.shape)
+            recorded["ctx_shape"] = tuple(ctx.shape)
+            recorded["pages_shape"] = tuple(pages.shape)
+            recorded["w_shape"] = tuple(w.shape)
+            return torch.zeros((q.shape[0] * q.shape[1], max_len), dtype=torch.float32)
+
+        def _mask_init_and_local_tokens(self, logits, lengths):
+            return logits
+
+    with (
+        patch(
+            "sglang.srt.layers.attention.dsa.utils.resolve_paged_mqa_logits_metadata_fn",
+            return_value=lambda ctx, bs, sms: torch.zeros(1, dtype=torch.int32),
+        ),
+        patch(
+            "sglang.srt.layers.deep_gemm_wrapper.entrypoint.configure_deep_gemm_num_sms",
+            side_effect=lambda sms: patch.dict({}, {}),
+        ),
+        patch(
+            "sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2",
+            side_effect=lambda lengths, out: out.zero_(),
+        ),
+        patch(
+            "sglang.kernels.ops.attention.dsv4.topk.topk_transform_paged_v2",
+            side_effect=lambda scores, seq_lens, page_tables, out, page_size, metadata: out.zero_(),
+        ),
+    ):
+        num_reqs, next_n, topk = 4, 2, 8
+        rows = num_reqs * next_n
+        half_rows = rows // 2
+        out = torch.empty((half_rows, topk), dtype=torch.int32)
+        plan = torch.empty((half_rows + 1, 2), dtype=torch.int32)
+        cache = _BatchPlanCache(key=("k",), layer_id=0)
+        _score_half(
+            _FakeIndexer(),
+            q_fp8=torch.zeros((rows, 2, 4), dtype=torch.float32),
+            weights=torch.zeros((rows, 2), dtype=torch.float32),
+            kv_cache_fp8=torch.zeros((1, 1), dtype=torch.float32),
+            block_tables=torch.zeros((rows, 4), dtype=torch.int32),
+            ctx_lens_2d=torch.full((rows, 1), 16, dtype=torch.int32),
+            seqlens=torch.full((rows,), 16, dtype=torch.int32),
+            max_seq_len=32,
+            next_n=next_n,
+            req_start=num_reqs // 2,
+            req_end=num_reqs,
+            num_sms=126,
+            blocksize=64,
+            plan=plan,
+            out=out,
+            batch_cache=cache,
+            half_idx=1,
+            use_dg_native=False,
+        )
+
+    assert recorded["q_shape"] == (half_rows, 1, 2, 4)
+    assert recorded["ctx_shape"] == (half_rows, 1)
+    assert recorded["pages_shape"] == (half_rows, 4)
+    assert recorded["w_shape"] == (half_rows, 2)
+
+

@@ -1713,7 +1713,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if topk_result is not None:
                 return topk_result
 
-        if use_dg_native and dcp_size == 1:
+        if (
+            _is_cuda
+            and not use_cute_dsl
+            and forward_batch.forward_mode.is_target_verify()
+            and next_n >= 2
+            and dcp_size == 1
+        ):
             from sglang.srt.layers.attention.dsa.hisparse_sbo import (
                 try_hisparse_sbo_topk,
             )
@@ -1734,6 +1740,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_offset=q_offset,
                 num_reqs=B,
                 next_n=next_n,
+                use_dg_native=use_dg_native,
             )
             if sbo_topk is not None:
                 return sbo_topk

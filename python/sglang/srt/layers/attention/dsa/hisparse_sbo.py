@@ -70,7 +70,6 @@ def sbo_block_reason(
     draft_tokens: int,
     topk_v2: bool,
     index_topk: int,
-    page_table_rows: int,
     score_table_rows: int,
     seqlen_rows: int,
     pool_reqs: int,
@@ -104,11 +103,7 @@ def sbo_block_reason(
         return "sms"
     if not topk_v2 or not 0 < index_topk <= 2048:
         return "topk"
-    if (
-        page_table_rows != q_offset
-        or score_table_rows < q_offset
-        or seqlen_rows != q_offset
-    ):
+    if score_table_rows < q_offset or seqlen_rows != q_offset:
         return "rows"
     return None
 
@@ -429,8 +424,6 @@ def _score_half(
     block_tables: torch.Tensor,
     ctx_lens_2d: torch.Tensor,
     seqlens: torch.Tensor,
-    real_page_table: torch.Tensor,
-    page_size: int,
     max_seq_len: int,
     next_n: int,
     req_start: int,
@@ -441,6 +434,7 @@ def _score_half(
     out: torch.Tensor,
     batch_cache: _BatchPlanCache,
     half_idx: int,
+    use_dg_native: bool = True,
 ) -> torch.Tensor:
     from sglang.kernels.ops.attention.dsa.paged_mqa_logits import _restore_row_stride
     from sglang.kernels.ops.attention.dsv4.topk import (
@@ -457,9 +451,17 @@ def _score_half(
     row0 = req_start * next_n
     row1 = req_end * next_n
     half = req_end - req_start
-    q = q_fp8[row0:row1].view(half, next_n, q_fp8.shape[1], q_fp8.shape[2])
-    ctx = ctx_lens_2d[req_start:req_end]
-    pages = block_tables[row0:row1:next_n]
+    if use_dg_native:
+        q = q_fp8[row0:row1].view(half, next_n, q_fp8.shape[1], q_fp8.shape[2])
+        ctx = ctx_lens_2d[req_start:req_end]
+        pages = block_tables[row0:row1:next_n]
+        chunk_next_n = next_n
+    else:
+        # SM90 paged MQA logits takes per-token split inputs [rows, 1, H, D].
+        q = q_fp8[row0:row1].unsqueeze(1)
+        ctx = ctx_lens_2d[row0:row1]
+        pages = block_tables[row0:row1]
+        chunk_next_n = 1
     schedules = batch_cache.schedules[half_idx]
     if schedules is None:
         meta_fn = resolve_paged_mqa_logits_metadata_fn()
@@ -476,7 +478,7 @@ def _score_half(
             schedules,
             max_seq_len,
             num_sms,
-            next_n,
+            chunk_next_n,
         )
     logits = _restore_row_stride(logits)
     if logits.dim() == 3:
@@ -496,12 +498,15 @@ def _score_half(
     if not batch_cache.planned[half_idx]:
         plan_topk_v2(lengths, out=plan)
         batch_cache.planned[half_idx] = True
+    # HiSparse swap-in indexes host_cache_locs by raw logical token position
+    # (0..seq_len-1), not physical KV pool slot. Passing page_tables=None
+    # selects raw logical indices directly and compiles out the table gather.
     topk_transform_paged_v2(
         logits,
         lengths,
-        real_page_table[row0:row1],
+        None,
         out,
-        page_size,
+        1,
         plan,
     )
     return out
@@ -559,6 +564,7 @@ def try_hisparse_sbo_topk(
     q_offset: int,
     num_reqs: int,
     next_n: int,
+    use_dg_native: bool = True,
 ) -> Optional[torch.Tensor]:
     """Score both halves and start the first swap. None keeps the full path."""
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -569,17 +575,17 @@ def try_hisparse_sbo_topk(
     coordinator = getattr(backend, "hisparse_coordinator", None)
     spec = getattr(coordinator, "spec_swap", None) if coordinator is not None else None
     attn_meta = getattr(metadata, "attn_metadata", None)
-    real_page_table = getattr(attn_meta, "real_page_table", None)
-    page_size = getattr(attn_meta, "page_size", 0)
     attn_tp, tbo = _parallel_gates()
     pool = getattr(forward_batch, "req_pool_indices", None)
     try:
+        # Note: DSAAttentionBackend.get_indexer_metadata() sets
+        # force_unfused_topk=True whenever HiSparse is active because HiSparse
+        # consumes raw logical token indices rather than page-table-mapped KV
+        # slots. topk_transform_paged_v2(..., page_tables=None) produces raw
+        # logical indices directly, so force_unfused_topk must not block SBO.
         topk_v2 = (
-            envs.SGLANG_DSA_FUSE_TOPK.get()
-            and not getattr(metadata, "force_unfused_topk", False)
-            and metadata.topk_backend.should_use_topk_v2()
+            metadata.topk_backend.should_use_topk_v2()
             and metadata.topk_transform_method == TopkTransformMethod.PAGED
-            and real_page_table is not None
         )
         reason = sbo_block_reason(
             enabled=envs.SGLANG_HISPARSE_SBO.get(),
@@ -599,9 +605,6 @@ def try_hisparse_sbo_topk(
             draft_tokens=int(getattr(backend, "speculative_num_draft_tokens", 0) or 0),
             topk_v2=topk_v2,
             index_topk=int(indexer.index_topk),
-            page_table_rows=(
-                -1 if real_page_table is None else int(real_page_table.shape[0])
-            ),
             score_table_rows=int(block_tables.shape[0]),
             seqlen_rows=int(seqlens_32.shape[0]) if seqlens_32.ndim == 1 else -1,
             pool_reqs=-1 if pool is None or pool.ndim != 1 else int(pool.shape[0]),
@@ -609,6 +612,9 @@ def try_hisparse_sbo_topk(
     except AttributeError:
         return None
     if reason is not None:
+        return None
+    expected_ctx_shape = (num_reqs, next_n) if use_dg_native else (q_offset, 1)
+    if tuple(ctx_lens_2d.shape) != expected_ctx_shape:
         return None
 
     stale = getattr(backend, "_hisparse_sbo_pending", None)
@@ -625,7 +631,6 @@ def try_hisparse_sbo_topk(
         return None
     events, (plan0, plan1) = prepared
     assert coordinator is not None
-    assert real_page_table is not None
 
     batch_key = (
         id(forward_batch),
@@ -636,6 +641,7 @@ def try_hisparse_sbo_topk(
         next_n,
         blocksize,
         indexer.sm_count,
+        bool(use_dg_native),
         bool(torch.cuda.is_current_stream_capturing()),
     )
     batch_cache = sbo.batch_cache_for(batch_key, layer_id)
@@ -684,8 +690,6 @@ def try_hisparse_sbo_topk(
             block_tables,
             ctx_lens_2d,
             seqlens_32,
-            real_page_table,
-            page_size,
             max_seq_len,
             next_n,
             req0,
@@ -696,6 +700,7 @@ def try_hisparse_sbo_topk(
             topk0,
             batch_cache,
             0,
+            use_dg_native=use_dg_native,
         )
         # Run gather + bucket_plan on main stream with all SMs so they are never
         # starved to 6 SMs while DeepGEMM runs on half 1.
@@ -719,8 +724,6 @@ def try_hisparse_sbo_topk(
             block_tables,
             ctx_lens_2d,
             seqlens_32,
-            real_page_table,
-            page_size,
             max_seq_len,
             next_n,
             mid,
@@ -731,6 +734,7 @@ def try_hisparse_sbo_topk(
             topk1,
             batch_cache,
             1,
+            use_dg_native=use_dg_native,
         )
         # Prepare half 1 on main stream (126 SMs) into workspace slot 1 while
         # copy 0 streams on the 6-CTA side stream, then queue copy 1 FIFO
