@@ -524,6 +524,7 @@ __global__ void __launch_bounds__(kSpecProbeThreads, 1) load_cache_to_device_buf
     SpecCacheState cache_state,
     SpecMissWorkspace miss_workspace,
     const int32_t* __restrict__ num_real_reqs,
+    int64_t req_offset,
     int64_t* __restrict__ miss_src_out,
     int32_t* __restrict__ miss_dst_out,
     int32_t* __restrict__ miss_count_out,
@@ -548,7 +549,7 @@ __global__ void __launch_bounds__(kSpecProbeThreads, 1) load_cache_to_device_buf
   const int tid = threadIdx.x;
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;
   int32_t* req_top_k_device_locs = top_k_device_locs + bid * top_k_device_locs_stride;
-  if (bid >= num_real_reqs[0]) {
+  if (static_cast<int64_t>(bid) + req_offset >= num_real_reqs[0]) {
     if (tid == 0) {
       req_count[bid] = 0;
       if constexpr (RecordMissPlan) {
@@ -782,6 +783,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
     SpecCacheState cache_state,
     SpecMissWorkspace miss_workspace,
     const int32_t* __restrict__ num_real_reqs,
+    int64_t req_offset,
     int64_t* __restrict__ miss_src_out,
     int32_t* __restrict__ miss_dst_out,
     int32_t* __restrict__ miss_count_out,
@@ -791,7 +793,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
     int64_t host_stride,
     int64_t plan_stride) {
   const int bid = blockIdx.x;
-  if (bid >= num_real_reqs[0]) return;
+  if (static_cast<int64_t>(bid) + req_offset >= num_real_reqs[0]) return;
 
   const int lane_id = threadIdx.x % WARP_SIZE;
   const int64_t rid = req_pool_indices[bid];
@@ -1286,7 +1288,7 @@ __device__ __forceinline__ void spec_copy_row(int lane, const char* src, char* d
 }
 
 // grid is kSpecCopyCtas. Dynamic smem holds the bucket offsets of the whole batch.
-template <bool Vectorized>
+template <bool Vectorized, int ITEM_SIZE_BYTES>
 __global__ void spec_bucketed_copy(
     const void* __restrict__ host_cache,
     const int64_t* __restrict__ host_binding,
@@ -1296,8 +1298,7 @@ __global__ void spec_bucketed_copy(
     const int32_t* __restrict__ offsets,
     int groups,
     int capacity,
-    int buckets,
-    int64_t item_size_bytes) {
+    int buckets) {
   extern __shared__ __align__(16) int spec_copy_storage[];
   const int width = buckets + 1;
   const int entries = groups * width;
@@ -1363,6 +1364,7 @@ __global__ void spec_bucketed_copy(
     return static_cast<int64_t>(group) * capacity + local;
   };
 
+  constexpr int64_t item_size_bytes = static_cast<int64_t>(ITEM_SIZE_BYTES);
   const char* host_base = static_cast<const char*>(host_cache);
   int64_t host_row_bytes = item_size_bytes;
   if (host_binding != nullptr) {
@@ -1376,10 +1378,18 @@ __global__ void spec_bucketed_copy(
 
   int64_t src_loc = 0;
   int32_t dst_loc = 0;
+  // Run the two shared-memory binary searches on lane 0 and broadcast to the warp
+  // so every lane avoids redundant smem/global lookups for the same row.
   auto resolve = [&](int64_t row) {
-    const int64_t pos = lookup(static_cast<int>(row));
-    src_loc = sorted_src[pos];
-    dst_loc = sorted_dst[pos];
+    int64_t lane0_src = 0;
+    int32_t lane0_dst = 0;
+    if (lane == 0) {
+      const int64_t pos = lookup(static_cast<int>(row));
+      lane0_src = sorted_src[pos];
+      lane0_dst = sorted_dst[pos];
+    }
+    src_loc = __shfl_sync(FULL_WARP_MASK, lane0_src, 0);
+    dst_loc = __shfl_sync(FULL_WARP_MASK, lane0_dst, 0);
   };
   if (index < count) {
     resolve(index);
@@ -1389,35 +1399,68 @@ __global__ void spec_bucketed_copy(
     char* dst_ptr = device_base + static_cast<int64_t>(dst_loc) * item_size_bytes;
     const bool vector_row =
         Vectorized && ((reinterpret_cast<uintptr_t>(src_ptr) | reinterpret_cast<uintptr_t>(dst_ptr)) % 16u) == 0;
-    if (vector_row && item_size_bytes <= 2 * WARP_SIZE * 16) {
-      const int vectors = static_cast<int>(item_size_bytes / 16);
-      const auto* src4 = reinterpret_cast<const uint4*>(src_ptr);
-      auto* dst4 = reinterpret_cast<uint4*>(dst_ptr);
-      uint4 head, tail;
-      if (lane < vectors) {
-        head = __ldg(src4 + lane);
-      }
-      if (lane + WARP_SIZE < vectors) {
-        tail = __ldg(src4 + lane + WARP_SIZE);
-      }
-      if (index + step < count) {
-        resolve(index + step);
-      }
-      if (lane < vectors) {
-        dst4[lane] = head;
-      }
-      if (lane + WARP_SIZE < vectors) {
-        dst4[lane + WARP_SIZE] = tail;
-      }
-    } else {
-      if (index + step < count) {
-        resolve(index + step);
-      }
+    if constexpr (Vectorized && ITEM_SIZE_BYTES <= 2 * WARP_SIZE * 16) {
       if (vector_row) {
-        spec_copy_row<true>(lane, src_ptr, dst_ptr, static_cast<int>(item_size_bytes));
-      } else {
-        spec_copy_row<false>(lane, src_ptr, dst_ptr, static_cast<int>(item_size_bytes));
+        constexpr int vectors = ITEM_SIZE_BYTES / 16;
+        const auto* src4 = reinterpret_cast<const uint4*>(src_ptr);
+        auto* dst4 = reinterpret_cast<uint4*>(dst_ptr);
+        uint4 v0, v1;
+        if (lane < vectors) {
+          v0 = __ldg(src4 + lane);
+        }
+        if (lane + WARP_SIZE < vectors) {
+          v1 = __ldg(src4 + lane + WARP_SIZE);
+        }
+        if (index + step < count) {
+          resolve(index + step);
+        }
+        if (lane < vectors) {
+          dst4[lane] = v0;
+        }
+        if (lane + WARP_SIZE < vectors) {
+          dst4[lane + WARP_SIZE] = v1;
+        }
+        continue;
       }
+    } else if constexpr (Vectorized && ITEM_SIZE_BYTES <= 3 * WARP_SIZE * 16) {
+      // Covers BF16 MLA rows (1152 B = 72 uint4s on 32-lane warps) with one
+      // in-flight load wave overlapped against the next row's resolve().
+      if (vector_row) {
+        constexpr int vectors = ITEM_SIZE_BYTES / 16;
+        const auto* src4 = reinterpret_cast<const uint4*>(src_ptr);
+        auto* dst4 = reinterpret_cast<uint4*>(dst_ptr);
+        uint4 v0, v1, v2;
+        if (lane < vectors) {
+          v0 = __ldg(src4 + lane);
+        }
+        if (lane + WARP_SIZE < vectors) {
+          v1 = __ldg(src4 + lane + WARP_SIZE);
+        }
+        if (lane + 2 * WARP_SIZE < vectors) {
+          v2 = __ldg(src4 + lane + 2 * WARP_SIZE);
+        }
+        if (index + step < count) {
+          resolve(index + step);
+        }
+        if (lane < vectors) {
+          dst4[lane] = v0;
+        }
+        if (lane + WARP_SIZE < vectors) {
+          dst4[lane + WARP_SIZE] = v1;
+        }
+        if (lane + 2 * WARP_SIZE < vectors) {
+          dst4[lane + 2 * WARP_SIZE] = v2;
+        }
+        continue;
+      }
+    }
+    if (index + step < count) {
+      resolve(index + step);
+    }
+    if (vector_row) {
+      spec_copy_row<true>(lane, src_ptr, dst_ptr, ITEM_SIZE_BYTES);
+    } else {
+      spec_copy_row<false>(lane, src_ptr, dst_ptr, ITEM_SIZE_BYTES);
     }
   }
 }
@@ -1482,6 +1525,11 @@ __global__ void spec_init_copy_span(unsigned long long* span) {
   span[1] = 0;
 }
 
+constexpr int64_t kSpecStagePrepare = 1;
+constexpr int64_t kSpecStageCopy = 2;
+constexpr int64_t kSpecStageCommit = 4;
+constexpr int64_t kSpecStageAll = kSpecStagePrepare | kSpecStageCopy | kSpecStageCommit;
+
 template <
     int BLOCK_SIZE,
     int NUM_TOP_K,
@@ -1514,7 +1562,9 @@ void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView miss_count_out,
     tvm::ffi::TensorView device_locs,
     tvm::ffi::TensorView host_binding,
-    tvm::ffi::TensorView copy_workspace) {
+    tvm::ffi::TensorView copy_workspace,
+    int64_t req_offset,
+    int64_t stage_mask) {
   using namespace host;
 
   static_assert(NUM_STEPS >= 1 && NUM_STEPS <= 8, "HiSparse speculative swap requires 1-8 steps.");
@@ -1523,6 +1573,10 @@ void load_cache_to_device_buffer_spec(
   static_assert(
       WORKSPACE_CAPACITY >= NUM_STEPS * NUM_TOP_K && WORKSPACE_CAPACITY <= 16384,
       "HiSparse speculative metadata must cover every occurrence and fit the compact hash index.");
+  RuntimeCheck(req_offset >= 0, "speculative request offset must be non-negative.");
+  RuntimeCheck(
+      stage_mask > 0 && (stage_mask & ~kSpecStageAll) == 0,
+      "speculative stage_mask must be a non-empty subset of PREPARE|COPY|COMMIT.");
 
   const auto* device_locs_ptr = PassThroughDeviceLocs ? static_cast<const int32_t*>(device_locs.data_ptr()) : nullptr;
   const int64_t device_locs_stride = PassThroughDeviceLocs ? device_locs.strides()[0] : 0;
@@ -1632,143 +1686,156 @@ void load_cache_to_device_buffer_spec(
   auto* global_min = reinterpret_cast<uint64_t*>(copy_bytes + copy_layout.global_min);
   auto* global_max = global_min + 1;
   const auto stream = LaunchKernel::resolve_device(device);
-  LaunchKernel(dim3(1), 1, stream)(spec_init_copy_span, reinterpret_cast<unsigned long long*>(global_min));
+  const bool run_prepare = (stage_mask & kSpecStagePrepare) != 0;
+  const bool run_copy = (stage_mask & kSpecStageCopy) != 0;
+  const bool run_commit = (stage_mask & kSpecStageCommit) != 0;
   const int copy_buckets = spec_copy_buckets(static_cast<int>(bs));
   const int copy_smem = spec_copy_smem_bytes(copy_buckets, static_cast<int>(bs));
-  RuntimeCheck(
-      copy_smem <= 48 * 1024,
-      "speculative copy shared memory (",
-      copy_smem,
-      " bytes) exceeds 48 KiB for batch size ",
-      bs,
-      ".");
+  if (run_prepare || run_copy) {
+    RuntimeCheck(
+        copy_smem <= 48 * 1024,
+        "speculative copy shared memory (",
+        copy_smem,
+        " bytes) exceeds 48 KiB for batch size ",
+        bs,
+        ".");
+  }
   constexpr int hash_mask = CompactHashPosition<WORKSPACE_CAPACITY>::MASK;
-  LaunchKernel(dim3(static_cast<uint32_t>(bs)), kSpecProbeThreads, stream)(
-      load_cache_to_device_buffer_spec_gather_kernel<
-          kSpecProbeThreads,
-          NUM_TOP_K,
-          HOT_BUFFER_SIZE,
-          ITEM_SIZE_BYTES,
-          NUM_STEPS,
-          RecordMissPlan,
-          PassThroughDeviceLocs,
-          LateBoundHostBase,
-          WORKSPACE_CAPACITY>,
-      static_cast<const int32_t*>(top_k_tokens.data_ptr()),
-      static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
-      static_cast<const int64_t*>(host_cache_locs.data_ptr()),
-      static_cast<int32_t*>(device_buffer_locs.data_ptr()),
-      host_cache_k.data_ptr(),
-      device_buffer_k.data_ptr(),
-      static_cast<int32_t*>(top_k_device_locs.data_ptr()),
-      static_cast<const int64_t*>(req_pool_indices.data_ptr()),
-      static_cast<const int32_t*>(seq_lens.data_ptr()),
-      device_locs_ptr,
-      device_locs_stride,
-      host_binding_ptr,
-      cache_state,
-      miss_workspace,
-      static_cast<const int32_t*>(num_real_reqs.data_ptr()),
-      miss_src_ptr,
-      miss_dst_ptr,
-      miss_count_ptr,
-      buffer_stride_0,
-      host_stride,
-      top_k_tokens_stride,
-      top_k_device_locs_stride,
-      plan_stride,
-      page_size,
-      raw_src,
-      raw_dst,
-      req_copy_count,
-      global_min,
-      global_max,
-      WORKSPACE_CAPACITY,
-      hash_mask);
-  LaunchKernel(dim3(static_cast<uint32_t>(bs)), kSpecPlanThreads, stream)(
-      spec_bucket_copy_plan,
-      req_copy_count,
-      global_min,
-      global_max,
-      raw_src,
-      raw_dst,
-      sorted_src,
-      sorted_dst,
-      copy_offsets,
-      WORKSPACE_CAPACITY,
-      copy_buckets);
+  if (run_prepare) {
+    LaunchKernel(dim3(1), 1, stream)(spec_init_copy_span, reinterpret_cast<unsigned long long*>(global_min));
+    LaunchKernel(dim3(static_cast<uint32_t>(bs)), kSpecProbeThreads, stream)(
+        load_cache_to_device_buffer_spec_gather_kernel<
+            kSpecProbeThreads,
+            NUM_TOP_K,
+            HOT_BUFFER_SIZE,
+            ITEM_SIZE_BYTES,
+            NUM_STEPS,
+            RecordMissPlan,
+            PassThroughDeviceLocs,
+            LateBoundHostBase,
+            WORKSPACE_CAPACITY>,
+        static_cast<const int32_t*>(top_k_tokens.data_ptr()),
+        static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
+        static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+        static_cast<int32_t*>(device_buffer_locs.data_ptr()),
+        host_cache_k.data_ptr(),
+        device_buffer_k.data_ptr(),
+        static_cast<int32_t*>(top_k_device_locs.data_ptr()),
+        static_cast<const int64_t*>(req_pool_indices.data_ptr()),
+        static_cast<const int32_t*>(seq_lens.data_ptr()),
+        device_locs_ptr,
+        device_locs_stride,
+        host_binding_ptr,
+        cache_state,
+        miss_workspace,
+        static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+        req_offset,
+        miss_src_ptr,
+        miss_dst_ptr,
+        miss_count_ptr,
+        buffer_stride_0,
+        host_stride,
+        top_k_tokens_stride,
+        top_k_device_locs_stride,
+        plan_stride,
+        page_size,
+        raw_src,
+        raw_dst,
+        req_copy_count,
+        global_min,
+        global_max,
+        WORKSPACE_CAPACITY,
+        hash_mask);
+    LaunchKernel(dim3(static_cast<uint32_t>(bs)), kSpecPlanThreads, stream)(
+        spec_bucket_copy_plan,
+        req_copy_count,
+        global_min,
+        global_max,
+        raw_src,
+        raw_dst,
+        sorted_src,
+        sorted_dst,
+        copy_offsets,
+        WORKSPACE_CAPACITY,
+        copy_buckets);
+  }
   auto commit_stream = stream;
 #ifndef USE_ROCM
-  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-  cudaStreamGetCaptureInfo(stream, &capture_status, nullptr);
-  SpecCommitOverlap* overlap =
-      capture_status == cudaStreamCaptureStatusNone ? spec_commit_overlap(device.device_id) : nullptr;
-  if (overlap != nullptr) {
-    CHECK_CUDA(cudaEventRecord(overlap->ready, stream));
-    CHECK_CUDA(cudaStreamWaitEvent(overlap->stream, overlap->ready, 0));
-    commit_stream = overlap->stream;
+  SpecCommitOverlap* overlap = nullptr;
+  if (run_copy && run_commit) {
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    cudaStreamGetCaptureInfo(stream, &capture_status, nullptr);
+    overlap = capture_status == cudaStreamCaptureStatusNone ? spec_commit_overlap(device.device_id) : nullptr;
+    if (overlap != nullptr) {
+      CHECK_CUDA(cudaEventRecord(overlap->ready, stream));
+      CHECK_CUDA(cudaStreamWaitEvent(overlap->stream, overlap->ready, 0));
+      commit_stream = overlap->stream;
+    }
   }
 #endif
-  if constexpr (ITEM_SIZE_BYTES % 16 == 0) {
-    LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
-        spec_bucketed_copy<true>,
-        host_cache_k.data_ptr(),
-        host_binding_ptr,
-        device_buffer_k.data_ptr(),
-        sorted_src,
-        sorted_dst,
-        copy_offsets,
-        static_cast<int>(bs),
-        WORKSPACE_CAPACITY,
-        copy_buckets,
-        static_cast<int64_t>(ITEM_SIZE_BYTES));
-  } else {
-    LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
-        spec_bucketed_copy<false>,
-        host_cache_k.data_ptr(),
-        host_binding_ptr,
-        device_buffer_k.data_ptr(),
-        sorted_src,
-        sorted_dst,
-        copy_offsets,
-        static_cast<int>(bs),
-        WORKSPACE_CAPACITY,
-        copy_buckets,
-        static_cast<int64_t>(ITEM_SIZE_BYTES));
+  if (run_copy) {
+    if constexpr (ITEM_SIZE_BYTES % 16 == 0) {
+      LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
+          spec_bucketed_copy<true, ITEM_SIZE_BYTES>,
+          host_cache_k.data_ptr(),
+          host_binding_ptr,
+          device_buffer_k.data_ptr(),
+          sorted_src,
+          sorted_dst,
+          copy_offsets,
+          static_cast<int>(bs),
+          WORKSPACE_CAPACITY,
+          copy_buckets);
+    } else {
+      LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
+          spec_bucketed_copy<false, ITEM_SIZE_BYTES>,
+          host_cache_k.data_ptr(),
+          host_binding_ptr,
+          device_buffer_k.data_ptr(),
+          sorted_src,
+          sorted_dst,
+          copy_offsets,
+          static_cast<int>(bs),
+          WORKSPACE_CAPACITY,
+          copy_buckets);
+    }
   }
 
   // Directory update reads the snapshot's scratch rows, not the bytes the copy is writing.
-  LaunchKernel(dim3(static_cast<uint32_t>(bs)), 512, commit_stream)(
-      load_cache_to_device_buffer_spec_commit_kernel<
-          NUM_TOP_K,
-          HOT_BUFFER_SIZE,
-          ITEM_SIZE_BYTES,
-          NUM_STEPS,
-          RecordMissPlan,
-          USE_PDL,
-          LateBoundHostBase,
-          WORKSPACE_CAPACITY>,
-      static_cast<const int32_t*>(top_k_tokens.data_ptr()),
-      static_cast<int32_t*>(top_k_device_locs.data_ptr()),
-      static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
-      static_cast<int32_t*>(device_buffer_locs.data_ptr()),
-      static_cast<const int64_t*>(host_cache_locs.data_ptr()),
-      host_cache_k.data_ptr(),
-      device_buffer_k.data_ptr(),
-      static_cast<const int64_t*>(req_pool_indices.data_ptr()),
-      static_cast<const int32_t*>(seq_lens.data_ptr()),
-      host_binding_ptr,
-      cache_state,
-      miss_workspace,
-      static_cast<const int32_t*>(num_real_reqs.data_ptr()),
-      miss_src_ptr,
-      miss_dst_ptr,
-      miss_count_ptr,
-      top_k_tokens_stride,
-      top_k_device_locs_stride,
-      buffer_stride_0,
-      host_stride,
-      plan_stride);
+  if (run_commit) {
+    LaunchKernel(dim3(static_cast<uint32_t>(bs)), 512, commit_stream)(
+        load_cache_to_device_buffer_spec_commit_kernel<
+            NUM_TOP_K,
+            HOT_BUFFER_SIZE,
+            ITEM_SIZE_BYTES,
+            NUM_STEPS,
+            RecordMissPlan,
+            USE_PDL,
+            LateBoundHostBase,
+            WORKSPACE_CAPACITY>,
+        static_cast<const int32_t*>(top_k_tokens.data_ptr()),
+        static_cast<int32_t*>(top_k_device_locs.data_ptr()),
+        static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
+        static_cast<int32_t*>(device_buffer_locs.data_ptr()),
+        static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+        host_cache_k.data_ptr(),
+        device_buffer_k.data_ptr(),
+        static_cast<const int64_t*>(req_pool_indices.data_ptr()),
+        static_cast<const int32_t*>(seq_lens.data_ptr()),
+        host_binding_ptr,
+        cache_state,
+        miss_workspace,
+        static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+        req_offset,
+        miss_src_ptr,
+        miss_dst_ptr,
+        miss_count_ptr,
+        top_k_tokens_stride,
+        top_k_device_locs_stride,
+        buffer_stride_0,
+        host_stride,
+        plan_stride);
+  }
 #ifndef USE_ROCM
   if (overlap != nullptr) {
     CHECK_CUDA(cudaEventRecord(overlap->done, commit_stream));

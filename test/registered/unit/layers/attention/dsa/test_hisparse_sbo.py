@@ -1,14 +1,24 @@
-"""Gates for overlapping HiSparse's speculative copy with the other half."""
+"""Gates and scheduling invariants for HiSparse SBO."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
 from sglang.srt.layers.attention.dsa.hisparse_sbo import (  # noqa: E402
     COPY_CTAS,
     MIN_REQUESTS,
+    HiSparseSbo,
+    _coordinator_layer_ids,
+    _Pending,
+    prepare_hisparse_sbo,
     request_halves,
     sbo_block_reason,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import (  # noqa: E402
+    model_capture_mode,
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
@@ -93,3 +103,134 @@ def test_gates_keep_the_full_batch_path():
     assert _reason(page_table_rows=1) == "rows"
     assert _reason(score_table_rows=MIN_REQUESTS) == "rows"
     assert _reason(pool_reqs=MIN_REQUESTS - 1) == "shape"
+
+
+class _FakeEvent:
+    def __init__(self) -> None:
+        self.records: list[object] = []
+
+    def record(self, stream=None) -> None:
+        self.records.append(stream)
+
+
+class _FakeStream:
+    def __init__(self, name: str = "side") -> None:
+        self.name = name
+        self.waited_events: list[object] = []
+
+    def wait_event(self, event) -> None:
+        self.waited_events.append(event)
+
+
+def test_coordinator_layer_ids_covers_pp_and_layer_map():
+    coord_pp = SimpleNamespace(
+        mem_pool_device=SimpleNamespace(start_layer=16, end_layer=20),
+        _pool_layer_index=None,
+    )
+    assert _coordinator_layer_ids(coord_pp) == [16, 17, 18, 19]
+
+    coord_map = SimpleNamespace(
+        mem_pool_device=SimpleNamespace(start_layer=0, end_layer=2),
+        _pool_layer_index={0: 0, 2: 1, 4: 2},
+    )
+    assert _coordinator_layer_ids(coord_map) == [0, 1, 2, 4]
+
+
+def test_prepare_hisparse_sbo_preallocates_events_for_cuda_graph_capture():
+    backend = SimpleNamespace(
+        device="cuda:0",
+        hisparse_coordinator=SimpleNamespace(
+            mem_pool_device=SimpleNamespace(start_layer=0, end_layer=4),
+            _pool_layer_index=None,
+        ),
+    )
+
+    real_empty = torch.empty
+
+    def cpu_empty(size, *, dtype=None, device=None):
+        return real_empty(size, dtype=dtype, device="cpu")
+
+    with (
+        patch("torch.cuda.Stream", side_effect=lambda *a, **kw: _FakeStream("sbo")),
+        patch("torch.cuda.Event", side_effect=_FakeEvent),
+        patch("torch.empty", side_effect=cpu_empty),
+    ):
+        prepare_hisparse_sbo(backend, max_rows=256)
+        sbo = HiSparseSbo.attach(backend)
+        assert sorted(sbo.events.keys()) == [0, 1, 2, 3]
+        assert sbo.plans is not None
+        assert sbo.plans.shape == (2, 257, 2)
+
+        # During model_capture_mode(), prepare_launch must succeed for every
+        # prepared layer instead of silently falling back to the full-batch path.
+        with model_capture_mode():
+            for layer_id in range(4):
+                prepared = sbo.prepare_launch(layer_id, 64, 64, torch.device("cpu"))
+                assert prepared is not None
+                events, (plan0, plan1) = prepared
+                assert events is sbo.events[layer_id]
+                assert plan0.shape == (65, 2)
+                assert plan1.shape == (65, 2)
+                assert plan0.data_ptr() != plan1.data_ptr()
+
+            # An unprepared layer still refuses to allocate events mid-capture.
+            assert sbo.prepare_launch(99, 64, 64, torch.device("cpu")) is None
+
+
+def test_batch_plan_cache_reuses_within_batch_and_resets_across_passes():
+    sbo = HiSparseSbo()
+    key_eager = (1, 2, 100, 200, 32, 4, 64, 132, False)
+    key_capture = (1, 2, 100, 200, 32, 4, 64, 132, True)
+
+    c0 = sbo.batch_cache_for(key_eager, layer_id=0)
+    c0.schedules[0] = [torch.zeros(1)]
+    c0.planned[0] = True
+
+    # Next layer in the same pass reuses the cache.
+    c1 = sbo.batch_cache_for(key_eager, layer_id=1)
+    assert c1 is c0
+    assert c1.planned[0] is True
+
+    # Transition from warmup to stream capture resets even on the same batch.
+    c_cap0 = sbo.batch_cache_for(key_capture, layer_id=0)
+    assert c_cap0 is not c0
+    assert c_cap0.schedules == [None, None]
+    assert c_cap0.planned == [False, False]
+
+    c_cap1 = sbo.batch_cache_for(key_capture, layer_id=2)
+    assert c_cap1 is c_cap0
+
+    # A new forward pass (layer_id <= last_layer_id) resets even with the same key.
+    c_next = sbo.batch_cache_for(key_capture, layer_id=0)
+    assert c_next is not c_cap0
+
+
+def test_pending_attend_waits_done0_then_done1_and_releases():
+    sbo = HiSparseSbo()
+    current = _FakeStream("current")
+    with patch("torch.cuda.Event", side_effect=_FakeEvent):
+        events = sbo.ensure_events(0)
+
+    calls: list[tuple[str, int]] = []
+
+    class _FakeBackend:
+        def __init__(self) -> None:
+            self._hisparse_sbo_pending = None
+
+        def _forward_flashmla_sparse(self, *, q_all, page_table_1, **_kwargs):
+            calls.append(("attn", q_all.shape[0]))
+            return q_all + 1
+
+    backend = _FakeBackend()
+    page = torch.zeros((8, 4), dtype=torch.int32)
+    pending = _Pending(sbo, backend, 0, page, half_reqs=2, num_steps=2, events=events)
+    backend._hisparse_sbo_pending = pending
+
+    q_all = torch.arange(8 * 2, dtype=torch.float32).view(8, 2)
+    with patch("torch.cuda.current_stream", return_value=current):
+        out = pending.attend(backend, q_all, torch.empty(0), 1.0, 2, None, None)
+
+    torch.testing.assert_close(out, q_all + 1)
+    assert calls == [("attn", 4), ("attn", 4)]
+    assert current.waited_events == [events.done0, events.done1]
+    assert backend._hisparse_sbo_pending is None

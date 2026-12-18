@@ -6,7 +6,11 @@ import pytest
 import torch
 
 from sglang.kernels.ops.kvcache.hisparse import (
+    SPEC_STAGE_COMMIT,
+    SPEC_STAGE_COPY,
+    SPEC_STAGE_PREPARE,
     HiSparseSpecState,
+    _spec_copy_workspace_bytes,
     copy_cache_planned_mla,
     load_cache_to_device_buffer_spec_mla,
 )
@@ -875,6 +879,142 @@ def test_shared_hicache_union_deduplicates_and_preserves_resident_kv(
                 device[selected_output[batch][valid].long()].cpu(),
                 host[selected[batch][valid].long().cpu()],
             )
+
+
+@pytest.mark.parametrize("item_words", [82, 144])
+def test_req_offset_respects_num_real_reqs_padding(item_words: int) -> None:
+    """Half-batch calls with req_offset > 0 must skip padded slots past num_real_reqs."""
+    num_reqs = 4
+    half = 2
+    num_steps = 2
+    num_top_k = 1024
+    hot_buffer_size = 2048
+    page_size = 64
+    seq_len = 4096
+    state = _make_state(
+        num_reqs=num_reqs,
+        hot_buffer_size=hot_buffer_size,
+        page_size=page_size,
+        scratch_size=2048,
+        seq_len=seq_len,
+        item_words=item_words,
+        metadata_occurrences=num_steps * num_top_k,
+    )
+    picks = (
+        (
+            torch.arange(num_steps * num_top_k, dtype=torch.int32, device=DEVICE)
+            + hot_buffer_size
+        )
+        .view(1, num_steps, num_top_k)
+        .repeat(half, 1, 1)
+        .contiguous()
+    )
+    seq_lens = torch.full((half * num_steps,), seq_len, dtype=torch.int32, device=DEVICE)
+    # Global batch has 3 real requests (indices 0, 1, 2) and 1 padded slot (index 3 -> rid 0).
+    num_real_reqs = torch.tensor([3], dtype=torch.int32, device=DEVICE)
+    # Second half covers global indices [2, 3]; slot 1 of this half is padded and aliases rid 0.
+    half1_reqs = torch.tensor([2, 0], dtype=torch.int64, device=DEVICE)
+    out = torch.full_like(picks, -1)
+    rid0_tokens_before = state.device_buffer_tokens[0].clone()
+    rid0_policy_before = state.swap_state.cache_policy[1].clone()
+
+    load_cache_to_device_buffer_spec_mla(
+        top_k_tokens=picks,
+        device_buffer_tokens=state.device_buffer_tokens,
+        host_cache_locs=state.host_cache_locs,
+        device_buffer_locs=state.device_buffer_locs,
+        host_cache=state.host_cache,
+        device_buffer=state.device_buffer,
+        top_k_device_locs=out,
+        req_pool_indices=half1_reqs,
+        seq_lens=seq_lens,
+        state=state.swap_state,
+        num_real_reqs=num_real_reqs,
+        req_offset=half,
+    )
+    torch.cuda.synchronize()
+
+    # Global request 2 (local bid 0) was real and swapped in cleanly.
+    _assert_output_matches_tokens(state, out[0], picks[0])
+    # Global request 3 (local bid 1) was padded: output zeroed and rid 0 state untouched.
+    assert torch.all(out[1] == 0)
+    torch.testing.assert_close(state.device_buffer_tokens[0], rid0_tokens_before)
+    torch.testing.assert_close(state.swap_state.cache_policy[1], rid0_policy_before)
+
+
+def test_staged_two_slot_workspace_matches_full_swap() -> None:
+    """PREPARE/COPY/COMMIT across two disjoint workspace slots matches full swap."""
+    num_reqs = 4
+    half = 2
+    num_steps = 2
+    num_top_k = 1024
+    hot_buffer_size = 2048
+    page_size = 64
+    seq_len = 4096
+    item_words = 144  # 1152-byte BF16 MLA row
+    meta_occ = num_steps * num_top_k
+
+    state = _make_state(
+        num_reqs=num_reqs,
+        hot_buffer_size=hot_buffer_size,
+        page_size=page_size,
+        scratch_size=2048,
+        seq_len=seq_len,
+        item_words=item_words,
+        metadata_occurrences=meta_occ,
+    )
+    ws = torch.empty(
+        2 * _spec_copy_workspace_bytes(half, meta_occ),
+        dtype=torch.uint8,
+        device=DEVICE,
+    )
+    staged_spec_state = state.swap_state._replace(copy_workspace=ws)
+
+    picks = (
+        (
+            torch.arange(num_steps * num_top_k, dtype=torch.int32, device=DEVICE)
+            + hot_buffer_size
+        )
+        .view(1, num_steps, num_top_k)
+        .repeat(num_reqs, 1, 1)
+        .contiguous()
+    )
+    seq_lens = torch.full((num_reqs * num_steps,), seq_len, dtype=torch.int32, device=DEVICE)
+    reqs = torch.arange(num_reqs, dtype=torch.int64, device=DEVICE)
+    num_real_reqs = torch.tensor([num_reqs], dtype=torch.int32, device=DEVICE)
+    out = torch.full_like(picks, -1)
+
+    def run_stage(half_idx: int, stage_mask: int) -> None:
+        r0 = half_idx * half
+        r1 = r0 + half
+        load_cache_to_device_buffer_spec_mla(
+            top_k_tokens=picks[r0:r1],
+            device_buffer_tokens=state.device_buffer_tokens,
+            host_cache_locs=state.host_cache_locs,
+            device_buffer_locs=state.device_buffer_locs,
+            host_cache=state.host_cache,
+            device_buffer=state.device_buffer,
+            top_k_device_locs=out[r0:r1],
+            req_pool_indices=reqs[r0:r1],
+            seq_lens=seq_lens[r0 * num_steps : r1 * num_steps],
+            state=staged_spec_state,
+            num_real_reqs=num_real_reqs,
+            req_offset=r0,
+            stage_mask=stage_mask,
+            workspace_slot=half_idx,
+        )
+
+    # Interleave prepare0 -> prepare1 (disjoint slots) -> copy0 -> commit0 -> copy1 -> commit1.
+    run_stage(0, SPEC_STAGE_PREPARE)
+    run_stage(1, SPEC_STAGE_PREPARE)
+    run_stage(0, SPEC_STAGE_COPY)
+    run_stage(0, SPEC_STAGE_COMMIT)
+    run_stage(1, SPEC_STAGE_COPY)
+    run_stage(1, SPEC_STAGE_COMMIT)
+    torch.cuda.synchronize()
+
+    for r in range(num_reqs):
+        _assert_output_matches_tokens(state, out[r], picks[r])
 
 
 if __name__ == "__main__":

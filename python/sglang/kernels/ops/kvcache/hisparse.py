@@ -47,38 +47,45 @@ def _spec_copy_workspace_for(
     device: torch.device,
     batch: int,
     capacity: int,
+    workspace_slot: int = 0,
 ) -> torch.Tensor:
     """Return the copy scratch for this call.
 
     A workspace stored on ``state`` was sized for the maximum batch at init.
     Replacing it would free a pointer that CUDA graphs may already have captured.
+    When ``workspace_slot > 0`` (e.g. slot 1 for the second SBO half), slices a
+    disjoint 16-byte-aligned region so two half-batch plans never alias.
     """
+    if workspace_slot < 0:
+        raise ValueError(
+            f"HiSparse workspace_slot must be non-negative, got {workspace_slot}."
+        )
     need = _spec_copy_workspace_bytes(batch, capacity)
+    offset = workspace_slot * need
+    total_need = offset + need
     buf = state.copy_workspace
     if buf is None:
-        return _take_spec_copy_workspace(device, batch, capacity)
+        buf = _take_spec_copy_workspace_bytes(device, total_need)
+        return buf[offset:total_need]
     if (
         buf.dtype != torch.uint8
         or not buf.is_contiguous()
         or buf.device != device
-        or buf.numel() < need
+        or buf.numel() < total_need
     ):
         raise ValueError(
             "HiSparse spec copy workspace must be a contiguous uint8 buffer "
-            f"of at least {need} bytes on {device}."
+            f"of at least {total_need} bytes on {device}."
         )
-    return buf
+    return buf[offset:total_need]
 
 
-def _take_spec_copy_workspace(
-    device: torch.device, batch: int, capacity: int
-) -> torch.Tensor:
+def _take_spec_copy_workspace_bytes(device: torch.device, need: int) -> torch.Tensor:
     """Reuse one device buffer across layers.
 
     A larger batch allocates a new buffer and keeps the previous one alive.
     Graphs captured against the previous pointer keep a valid allocation.
     """
-    need = _spec_copy_workspace_bytes(batch, capacity)
     buf = _SPEC_COPY_WORKSPACE.get(device)
     if buf is None or buf.device != device or buf.numel() < need:
         if buf is not None:
@@ -86,6 +93,14 @@ def _take_spec_copy_workspace(
         buf = torch.empty(need, dtype=torch.uint8, device=device)
         _SPEC_COPY_WORKSPACE[device] = buf
     return buf
+
+
+def _take_spec_copy_workspace(
+    device: torch.device, batch: int, capacity: int
+) -> torch.Tensor:
+    return _take_spec_copy_workspace_bytes(
+        device, _spec_copy_workspace_bytes(batch, capacity)
+    )
 
 
 class HiSparseSpecState(NamedTuple):
@@ -147,9 +162,13 @@ def _jit_spec_module(
     )
 
 
-# Mirrors the static_asserts in kvcacheio/hisparse_spec.cuh.
+# Mirrors the static_asserts and stage bitmasks in kvcacheio/hisparse_spec.cuh.
 SPEC_SWAP_MAX_STEPS = 8
 SPEC_SWAP_MAX_OCCURRENCES = 16384
+SPEC_STAGE_PREPARE = 1
+SPEC_STAGE_COPY = 2
+SPEC_STAGE_COMMIT = 4
+SPEC_STAGE_ALL = SPEC_STAGE_PREPARE | SPEC_STAGE_COPY | SPEC_STAGE_COMMIT
 
 
 def load_cache_to_device_buffer_spec_mla(
@@ -170,6 +189,9 @@ def load_cache_to_device_buffer_spec_mla(
     miss_count: torch.Tensor | None = None,
     device_locs: torch.Tensor | None = None,
     host_binding: torch.Tensor | None = None,
+    req_offset: int = 0,
+    stage_mask: int = SPEC_STAGE_ALL,
+    workspace_slot: int = 0,
 ) -> None:
     """Resolve all speculative steps and swap unique misses.
 
@@ -222,6 +244,8 @@ def load_cache_to_device_buffer_spec_mla(
         host_cache.stride(0) * host_cache.element_size() != item_size_bytes
     ):
         raise ValueError("Host and device KV row widths must match.")
+    if req_offset < 0:
+        raise ValueError(f"HiSparse req_offset must be non-negative, got {req_offset}.")
     if top_k_tokens.size(0) == 0:
         return
     record_miss_plan = miss_src is not None
@@ -268,6 +292,7 @@ def load_cache_to_device_buffer_spec_mla(
         device_buffer.device,
         top_k_tokens.size(0),
         workspace_capacity,
+        workspace_slot=workspace_slot,
     )
     module = _jit_spec_module(
         item_size_bytes,
@@ -305,6 +330,8 @@ def load_cache_to_device_buffer_spec_mla(
         device_locs if device_locs is not None else empty_device,
         host_binding if host_binding is not None else empty_device,
         copy_workspace,
+        req_offset,
+        stage_mask,
     )
 
 

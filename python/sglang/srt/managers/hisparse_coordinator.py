@@ -28,6 +28,8 @@ if is_xpu():
             "copy_cache_planned_mla has no AOT sgl_kernel implementation."
         )
 
+    SPEC_STAGE_ALL = 7
+
     def load_blocks_to_device_buffer_mha(*args, **kwargs):
         raise RuntimeError(
             "MiniMax M3 HiSparse block swap-in is unsupported on XPU: "
@@ -36,6 +38,7 @@ if is_xpu():
 
 else:
     from sglang.kernels.ops.kvcache.hisparse import (
+        SPEC_STAGE_ALL,
         SPEC_SWAP_MAX_OCCURRENCES,
         SPEC_SWAP_MAX_STEPS,
         HiSparseSpecState,
@@ -280,10 +283,18 @@ class HiSparseSpecSwapManager:
             device=coordinator.device,
         )
         copy_capacity = min(SPEC_SWAP_MAX_OCCURRENCES, self._scratch_state.size(1) // 5)
-        # One buffer for every layer. Sized for the full request pool so a
-        # later, larger batch cannot free a pointer captured in a CUDA graph.
-        self._copy_workspace = torch.empty(
+        # One buffer for every layer. Sized to cover both a full batch and two
+        # side-by-side SBO half-batch slots so a later batch cannot free a
+        # pointer captured in a CUDA graph.
+        copy_ws_bytes = max(
             _spec_copy_workspace_bytes(max_num_req_slots, copy_capacity),
+            2
+            * _spec_copy_workspace_bytes(
+                (max_num_req_slots + 1) // 2, copy_capacity
+            ),
+        )
+        self._copy_workspace = torch.empty(
+            copy_ws_bytes,
             dtype=torch.uint8,
             device=coordinator.device,
         )
@@ -560,6 +571,8 @@ class HiSparseSpecSwapManager:
         layer_id: int,
         *,
         req_offset: int = 0,
+        stage_mask: int = SPEC_STAGE_ALL,
+        workspace_slot: int = 0,
         **plan,
     ) -> torch.Tensor:
         if not self.enabled:
@@ -597,6 +610,9 @@ class HiSparseSpecSwapManager:
             seq_lens=compressed_seq_lens,
             state=self.states[layer_id],
             num_real_reqs=coordinator.num_real_reqs,
+            req_offset=req_offset,
+            stage_mask=stage_mask,
+            workspace_slot=workspace_slot,
             **plan,
         )
         return top_k_indices
@@ -1478,6 +1494,8 @@ class HiSparseCoordinator:
         layer_id: int,
         record_plan: bool = False,
         req_offset: int = 0,
+        stage_mask: int = SPEC_STAGE_ALL,
+        workspace_slot: int = 0,
     ) -> torch.Tensor:
         """Run the full plan+IO swap-in kernel for one layer; return its slot table.
 
@@ -1502,6 +1520,8 @@ class HiSparseCoordinator:
                 top_k_result,
                 layer_id,
                 req_offset=req_offset,
+                stage_mask=stage_mask,
+                workspace_slot=workspace_slot,
                 **plan,
             )
         if top_k_result.ndim != 2:
@@ -1599,6 +1619,8 @@ class HiSparseCoordinator:
         top_k_result: torch.Tensor,
         layer_id: int,
         req_offset: int = 0,
+        stage_mask: int = SPEC_STAGE_ALL,
+        workspace_slot: int = 0,
     ) -> torch.Tensor:
         """Swap selected top-k tokens into device memory and return their indices.
 
@@ -1610,9 +1632,11 @@ class HiSparseCoordinator:
         verify batch do not overwrite each other. It is only valid while
         prefetch is off: prefetch records one plan for the whole batch.
         """
-        if req_offset != 0 and (self.enable_prefetch or top_k_result.ndim != 3):
+        if (
+            req_offset != 0 or stage_mask != SPEC_STAGE_ALL or workspace_slot != 0
+        ) and (self.enable_prefetch or top_k_result.ndim != 3):
             raise RuntimeError(
-                "HiSparse req_offset is only valid for a speculative swap "
+                "HiSparse staged/offset swap is only valid for a speculative swap "
                 "with shared-index prefetch disabled."
             )
         if self._pool_layer_index is not None:
@@ -1624,6 +1648,8 @@ class HiSparseCoordinator:
                 top_k_result,
                 layer_id,
                 req_offset=req_offset,
+                stage_mask=stage_mask,
+                workspace_slot=workspace_slot,
             )
 
         num_reqs = req_pool_indices.size(0)
